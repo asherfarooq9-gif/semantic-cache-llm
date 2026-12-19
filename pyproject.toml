@@ -1,0 +1,32 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "semantic-cache-llm"
+version = "0.1.0"
+description = "A tenant-scoped embedding cache for repeated LLM requests"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+semantic-cache-demo = "semantic_cache_llm.demo:main"
+
+[dependency-groups]
+dev = [
+    "bandit>=1.9,<2",
+    "pytest>=8.4,<10",
+    "ruff>=0.14,<1",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-config --strict-markers"
