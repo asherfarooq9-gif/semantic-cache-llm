@@ -1,9 +1,10 @@
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Event
 
 import pytest
 
+import semantic_cache_llm.cache as cache_module
 from semantic_cache_llm import CacheMode, CacheScope, CacheStatus, SemanticCache
 from semantic_cache_llm.demo import run_demo
 
@@ -116,6 +117,27 @@ def test_settings_order_does_not_change_scope() -> None:
     )
 
 
+@pytest.mark.parametrize("settings", [{"nested": {1: "value"}}, {"nested": [{1: "value"}]}])
+def test_nested_non_string_keys_cannot_alias_json_settings(settings: dict) -> None:
+    with pytest.raises(ValueError, match="settings keys must be strings"):
+        CacheScope.from_request(tenant="one", model="m", namespace="n", settings=settings)
+
+
+def test_expiry_order_is_independent_of_lru_order() -> None:
+    clock = FakeClock()
+    cache = SemanticCache(FakeEmbedder(), ttl_seconds=10, capacity=2, clock=clock)
+    cache.complete(_scope(), "first", _generate)
+    clock.now = 5
+    cache.complete(_scope(), "second", _generate)
+    cache.complete(_scope(), "first", _generate)
+    cache.complete(_scope(), "third", _generate)
+    clock.now = 10
+    assert cache.metrics().entries == 1
+    assert cache.metrics().expirations == 1
+    assert cache.metrics().evictions == 1
+    assert cache.complete(_scope(), "third", _generate).status is CacheStatus.EXACT_HIT
+
+
 def test_expiry_is_inclusive_and_hits_do_not_extend_it() -> None:
     clock = FakeClock()
     cache = SemanticCache(FakeEmbedder(), ttl_seconds=10, clock=clock)
@@ -185,19 +207,70 @@ def test_invalid_embedding_does_not_create_an_entry(invalid: str) -> None:
     assert cache.metrics().entries == 0
 
 
-def test_concurrent_cold_calls_leave_one_entry() -> None:
+@pytest.mark.parametrize("fails", [False, True])
+def test_concurrent_cold_calls_share_provider_outcome(monkeypatch, fails: bool) -> None:
     cache = SemanticCache(FakeEmbedder())
-    barrier = Barrier(2)
+    started, joined, release = Event(), Event(), Event()
+
+    class ObservableFuture(Future):
+        def result(self, timeout=None):
+            joined.set()
+            return super().result(timeout)
+
+    monkeypatch.setattr(cache_module, "Future", ObservableFuture)
 
     def generate(prompt: str) -> str:
-        barrier.wait(timeout=5)
+        started.set()
+        assert release.wait(timeout=5)
+        if fails:
+            raise RuntimeError("Provider failed")
         return _generate(prompt)
 
     with ThreadPoolExecutor(2) as executor:
-        calls = [executor.submit(cache.complete, _scope(), "source", generate) for _ in range(2)]
-        assert all(call.result(timeout=6).status is CacheStatus.MISS for call in calls)
-    assert cache.metrics().entries == 1
+        leader = executor.submit(cache.complete, _scope(), "source", generate)
+        assert started.wait(timeout=5)
+        follower = executor.submit(cache.complete, _scope(), "source", lambda _: "Unexpected")
+        try:
+            assert joined.wait(timeout=5)
+            other = cache.complete(_scope(tenant="two"), "source", _generate)
+            assert other.status is CacheStatus.MISS
+        finally:
+            release.set()
+        if fails:
+            for call in (leader, follower):
+                with pytest.raises(RuntimeError, match="Provider failed"):
+                    call.result(timeout=5)
+            assert cache.complete(_scope(), "source", _generate).status is CacheStatus.MISS
+            return
+        assert leader.result(timeout=5).status is CacheStatus.MISS
+        shared = follower.result(timeout=5)
+        assert shared.status is CacheStatus.COALESCED
+        assert shared.response == "Completion for source"
+    assert cache.metrics().entries == 2
     assert cache.metrics().misses == 2
+    assert cache.metrics().coalesced == 1
+    assert cache.complete(_scope(), "source", _generate).status is CacheStatus.EXACT_HIT
+
+
+def test_join_timeout_does_not_cancel_in_flight_generation() -> None:
+    cache = SemanticCache(FakeEmbedder(), join_timeout_seconds=0.01)
+    started, release = Event(), Event()
+
+    def generate(prompt: str) -> str:
+        started.set()
+        assert release.wait(timeout=5)
+        return _generate(prompt)
+
+    with ThreadPoolExecutor(1) as executor:
+        leader = executor.submit(cache.complete, _scope(), "source", generate)
+        try:
+            assert started.wait(timeout=5)
+            with pytest.raises(TimeoutError):
+                cache.complete(_scope(), "source", _generate)
+        finally:
+            release.set()
+        assert leader.result(timeout=5).status is CacheStatus.MISS
+    assert cache.metrics().entries == 1
     assert cache.complete(_scope(), "source", _generate).status is CacheStatus.EXACT_HIT
 
 
@@ -209,6 +282,7 @@ def test_demo_reports_observed_workload() -> None:
         "semantic_hits": 1,
         "misses": 3,
         "bypasses": 1,
+        "coalesced": 0,
         "evictions": 0,
         "expirations": 0,
         "entries": 3,

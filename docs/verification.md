@@ -2,33 +2,31 @@
 
 Local verification recorded on 2026-12-19 UTC.
 
-The dependency audit checks the locked runtime dependencies against PyPI advisory data.
-
 ## Locked environment
 
-Command `uv sync --locked`.
+Command `uv sync --offline --locked`.
 
 Exit status `0`.
 
 ```text
 Resolved 14 packages in 1ms
-Checked 13 packages in 0.20ms
+Checked 13 packages in 0.28ms
 ```
 
 ## Tests
 
-Command `uv run --locked pytest -q`.
+Command `uv run --offline --locked pytest -q`.
 
 Exit status `0`.
 
 ```text
-.......................                                                  [100%]
-23 passed in 0.03s
+............................                                             [100%]
+28 passed in 0.05s
 ```
 
 ## Lint
 
-Command `uv run --locked ruff check .`.
+Command `uv run --offline --locked ruff check .`.
 
 Exit status `0`.
 
@@ -38,17 +36,17 @@ All checks passed!
 
 ## Formatting
 
-Command `uv run --locked ruff format --check .`.
+Command `uv run --offline --locked ruff format --check .`.
 
 Exit status `0`.
 
 ```text
-7 files already formatted
+8 files already formatted
 ```
 
 ## Static security scan
 
-Command `uv run --locked bandit -r src`.
+Command `uv run --offline --locked bandit -r src`.
 
 Exit status `0`.
 
@@ -58,13 +56,13 @@ Exit status `0`.
 [main]	INFO	cli include tests: None
 [main]	INFO	cli exclude tests: None
 [main]	INFO	running on Python 3.12.14
-Run started:2026-12-19 09:22:45.937152+00:00
+Run started:2026-12-19 19:42:40.994589+00:00
 
 Test results:
 	No issues identified.
 
 Code scanned:
-	Total lines of code: 298
+	Total lines of code: 357
 	Total lines skipped (#nosec): 0
 	Total potential issues skipped due to specifically being disabled (e.g., #nosec BXXX): 0
 
@@ -83,5 +81,9 @@ Files skipped (0):
 ```
 
 ## Runtime dependency audit
+
+Command `uv export --offline --locked --no-dev --no-emit-project --format requirements-txt --quiet`.
+
+Exit status `0`.
 
 The locked export contains zero third-party runtime dependencies.

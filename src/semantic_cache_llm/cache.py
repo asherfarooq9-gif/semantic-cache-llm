@@ -4,18 +4,33 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
+from concurrent.futures import Future
 from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import sha256
 from json import dumps
 from math import fsum, isfinite, sqrt
-from threading import Lock
+from threading import Lock, get_ident
 from time import monotonic
 
 from .embedding import Embedder
 
 _MAX_PROMPT_CHARS = 16_384
 _MAX_SCOPE_CHARS = 128
+_MAX_SETTINGS_DEPTH = 32
+
+
+def _validate_json_keys(value: object, depth: int = 0) -> None:
+    if depth > _MAX_SETTINGS_DEPTH:
+        raise ValueError("settings exceed maximum nesting depth")
+    if isinstance(value, dict):
+        if any(not isinstance(key, str) for key in value):
+            raise ValueError("settings keys must be strings")
+        for child in value.values():
+            _validate_json_keys(child, depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            _validate_json_keys(child, depth + 1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,10 +56,10 @@ class CacheScope:
         for field, value in (("tenant", tenant), ("model", model), ("namespace", namespace)):
             if not value.strip() or len(value) > _MAX_SCOPE_CHARS:
                 raise ValueError(f"{field} must contain 1 to {_MAX_SCOPE_CHARS} characters")
-        if settings is not None and any(not isinstance(key, str) for key in settings):
-            raise ValueError("settings keys must be strings")
+        generation_settings = dict(settings or {})
+        _validate_json_keys(generation_settings)
         encoded = dumps(
-            [system_prompt, dict(settings or {})],
+            [system_prompt, generation_settings],
             sort_keys=True,
             separators=(",", ":"),
             allow_nan=False,
@@ -63,6 +78,7 @@ class CacheStatus(StrEnum):
     SEMANTIC_HIT = "semantic_hit"
     MISS = "miss"
     BYPASS = "bypass"
+    COALESCED = "coalesced"
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,22 +97,35 @@ class CacheMetrics:
     evictions: int
     expirations: int
     entries: int
+    coalesced: int = 0
 
     @property
     def hit_rate(self) -> float:
         hits = self.exact_hits + self.semantic_hits
-        lookups = hits + self.misses
+        lookups = hits + self.misses + self.coalesced
         return hits / lookups if lookups else 0.0
 
 
 @dataclass(slots=True)
 class _Entry:
     response: str
-    expires_at: float
     vector: tuple[float, ...] | None
 
 
+@dataclass(slots=True)
+class _Flight:
+    owner: int
+    outcome: Future[CacheResult]
+
+
 _Key = tuple[CacheScope, CacheMode, str]
+
+
+def _generate_text(generate: Callable[[str], str], prompt: str) -> str:
+    result = generate(prompt)
+    if not isinstance(result, str):
+        raise TypeError("generator must return a string")
+    return result
 
 
 class SemanticCache:
@@ -110,12 +139,15 @@ class SemanticCache:
         ttl_seconds: float = 300.0,
         capacity: int = 256,
         max_response_chars: int = 16_384,
+        join_timeout_seconds: float = 30.0,
         clock: Callable[[], float] = monotonic,
     ) -> None:
         if not 0 < threshold <= 1:
             raise ValueError("threshold must be greater than zero and at most one")
         if not isfinite(ttl_seconds) or ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be finite and positive")
+        if not isfinite(join_timeout_seconds) or join_timeout_seconds <= 0:
+            raise ValueError("join_timeout_seconds must be finite and positive")
         if capacity < 1 or max_response_chars < 1:
             raise ValueError("capacity and max_response_chars must be positive")
         if not 1 <= embedder.dimension <= 4096:
@@ -127,8 +159,11 @@ class SemanticCache:
         self._ttl = ttl_seconds
         self._capacity = capacity
         self._max_response_chars = max_response_chars
+        self._join_timeout = join_timeout_seconds
         self._clock = clock
         self._entries: OrderedDict[_Key, _Entry] = OrderedDict()
+        self._expirations_by_key: OrderedDict[_Key, float] = OrderedDict()
+        self._in_flight: dict[_Key, _Flight] = {}
         self._lock = Lock()
         self._counts = dict.fromkeys(CacheStatus, 0)
         self._evictions = 0
@@ -149,7 +184,7 @@ class SemanticCache:
         if mode is CacheMode.BYPASS:
             with self._lock:
                 self._counts[CacheStatus.BYPASS] += 1
-            return CacheResult(generate(prompt), CacheStatus.BYPASS)
+            return CacheResult(_generate_text(generate, prompt), CacheStatus.BYPASS)
 
         key = (scope, mode, sha256(prompt.encode()).hexdigest())
         with self._lock:
@@ -157,29 +192,57 @@ class SemanticCache:
             hit = self._exact_result(key)
             if hit is not None:
                 return hit
+            flight = self._in_flight.get(key)
+            if flight is None:
+                flight = _Flight(get_ident(), Future())
+                self._in_flight[key] = flight
+                lead = True
+            else:
+                lead = False
 
+        if not lead:
+            if flight.owner == get_ident():
+                raise RuntimeError("a cache callback cannot join its own request")
+            result = flight.outcome.result(timeout=self._join_timeout)
+            with self._lock:
+                self._counts[CacheStatus.COALESCED] += 1
+            return CacheResult(result.response, CacheStatus.COALESCED, result.similarity)
+
+        try:
+            result = self._complete_miss(key, prompt, generate)
+        except BaseException as exc:
+            with self._lock:
+                del self._in_flight[key]
+                flight.outcome.set_exception(exc)
+            raise
+        else:
+            with self._lock:
+                del self._in_flight[key]
+                flight.outcome.set_result(result)
+            return result
+
+    def _complete_miss(self, key: _Key, prompt: str, generate: Callable[[str], str]) -> CacheResult:
+        scope, mode, _ = key
         vector = self._normalize(prompt) if mode is CacheMode.SEMANTIC else None
         with self._lock:
             self._prune(self._clock())
-            hit = self._exact_result(key)
-            if hit is not None:
-                return hit
             if vector is not None:
                 hit = self._nearest_result(scope, vector)
                 if hit is not None:
                     return hit
             self._counts[CacheStatus.MISS] += 1
 
-        response = generate(prompt)
+        response = _generate_text(generate, prompt)
         if len(response) <= self._max_response_chars:
             with self._lock:
                 now = self._clock()
                 self._prune(now)
-                if key not in self._entries:
-                    self._entries[key] = _Entry(response, now + self._ttl, vector)
-                    if len(self._entries) > self._capacity:
-                        self._entries.popitem(last=False)
-                        self._evictions += 1
+                self._entries[key] = _Entry(response, vector)
+                self._expirations_by_key[key] = now + self._ttl
+                if len(self._entries) > self._capacity:
+                    evicted_key, _ = self._entries.popitem(last=False)
+                    del self._expirations_by_key[evicted_key]
+                    self._evictions += 1
         return CacheResult(response, CacheStatus.MISS)
 
     def metrics(self) -> CacheMetrics:
@@ -194,6 +257,7 @@ class SemanticCache:
                 evictions=self._evictions,
                 expirations=self._expirations,
                 entries=len(self._entries),
+                coalesced=self._counts[CacheStatus.COALESCED],
             )
 
     def _exact_result(self, key: _Key) -> CacheResult | None:
@@ -226,7 +290,7 @@ class SemanticCache:
         return CacheResult(self._entries[best_key].response, CacheStatus.SEMANTIC_HIT, best_score)
 
     def _normalize(self, prompt: str) -> tuple[float, ...] | None:
-        values = self._embedder.encode(prompt)
+        values = tuple(self._embedder.encode(prompt))
         if len(values) != self._dimension or not all(isfinite(value) for value in values):
             raise ValueError("embedder must return a finite vector of the configured dimension")
         scale = max(abs(value) for value in values)
@@ -237,7 +301,11 @@ class SemanticCache:
         return tuple(value / length for value in scaled)
 
     def _prune(self, now: float) -> None:
-        expired = [key for key, entry in self._entries.items() if entry.expires_at <= now]
-        for key in expired:
+        # Fixed TTL and monotonic insertion times keep deadlines in insertion order.
+        while self._expirations_by_key:
+            key, deadline = next(iter(self._expirations_by_key.items()))
+            if deadline > now:
+                break
+            del self._expirations_by_key[key]
             del self._entries[key]
-        self._expirations += len(expired)
+            self._expirations += 1

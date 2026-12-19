@@ -11,8 +11,8 @@ The exact fast path avoids both embedding and generation. A semantic hit trades 
 - **Quality.** A single cosine threshold misses subtle distinctions such as negation, amounts, dates, and scope changes. Use exact-only or bypass for sensitive requests. Evaluate semantic reuse on labeled request pairs before broadening eligibility.
 - **Isolation.** The cache consumes tenant identity from a trusted caller and keys entries by tenant and generation context. Per-tenant limits or separate stores would give stronger resource isolation and retention controls.
 - **Freshness.** Fixed expiry bounds reuse duration. Include content or policy versions in the scope when a change should invalidate previous answers immediately.
-- **Concurrency.** State changes and metrics are synchronized. Embedding and generation run outside the cache lock. Two requests can generate in parallel for a cold key, and the first inserted result becomes the reusable response. An in-flight map keyed by exact request identity could coalesce duplicate work.
-- **Scale.** Exact lookup is constant-time on average. Expiry cleanup is linear in the current entry count, and semantic lookup scans same-scope vectors after inspecting the entry keys. Larger deployments can use separate expiry indexing and partitioned vector search with post-retrieval scope and threshold checks.
+- **Concurrency.** State changes and metrics are synchronized. An in-flight map shares results or errors between concurrent requests for the same key. Embedding and generation run outside the cache lock. A join timeout bounds a follower's wait, and adapter timeouts bound the provider call.
+- **Scale.** Exact lookup is constant-time on average, with expiry cleanup proportional to the number of newly expired entries. Semantic lookup scans same-scope vectors after inspecting the entry keys. Larger deployments can use partitioned vector search with post-retrieval scope and threshold checks.
 
 ## Evaluate against a baseline
 

@@ -47,9 +47,10 @@ A caller can pass its model invocation as the `generate(prompt) -> str` function
 - Exact lookup uses a digest of the original prompt. The exact-hit path avoids calling the embedder.
 - Semantic lookup scores vectors with cosine similarity inside the same scope. A semantic hit refreshes the source entry's LRU position without adding a new vector, avoiding chains of approximate matches.
 - Each response has a fixed TTL measured from insertion. Expired entries are removed on access and capacity pressure evicts the least recently used entry. Failed and oversized completions are never inserted.
-- Hit rate is `(exact hits + semantic hits) / (exact hits + semantic hits + misses)`. A miss counts when the generator is called, including a call that fails. Bypasses have a separate counter.
+- Concurrent requests for the same scoped key share in-flight work. A successful join reports `coalesced`. A join waits up to `join_timeout_seconds`, which defaults to 30 seconds, and raises `TimeoutError` if the request is still running. Set timeouts on the embedding and generation adapters as well.
+- Hit rate is cache hits divided by cache hits, misses, and successful joins. A miss counts when the generator is called, including a call that fails. Bypasses have a separate counter.
 
-Storage is process-local and capacity is shared across tenants. Cached responses and vectors remain in memory until eviction or expiry cleanup. Concurrent requests can independently generate a completion on the same cold key. Semantic lookup is a linear scan, and cosine similarity can give high scores to prompts that require different answers. See [interview notes](docs/interview-notes.md) for trade-offs and how to evaluate reuse safely.
+Storage and in-flight coordination are process-local, and capacity is shared across tenants. Cached responses and vectors remain in memory until eviction or expiry cleanup. Limit concurrent requests at the application boundary. Semantic lookup is a linear scan, and cosine similarity can give high scores to prompts that require different answers. See [interview notes](docs/interview-notes.md) for trade-offs and how to evaluate reuse safely.
 
 ## Verification
 
